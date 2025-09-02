@@ -1,0 +1,414 @@
+-- Load OrionLib local OrionLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/jensonhirst/Orion/main/source"))()
+
+-- Window
+local Window = OrionLib:MakeWindow({
+	Name = "Doors Hub",
+	HidePremium = false,
+	SaveConfig = true,
+	ConfigFolder = "DoorsHub",
+	IntroEnabled = false
+})
+
+-- Tabs & Sections
+local MainTab = Window:MakeTab({Name = "Main", Icon = "rbxassetid://4483345998"})
+local ESPTab  = Window:MakeTab({Name = "ESP / Visuals", Icon = "rbxassetid://4483345998"})
+local MonsterTab = Window:MakeTab({Name = "Monsters", Icon = "rbxassetid://4483345998"})
+
+local MovementSection = MainTab:AddSection({Name = "Movement"})
+local FarmSection     = MainTab:AddSection({Name = "Auto Farm"})
+local BooksSection    = MainTab:AddSection({Name = "Books / Code"})
+local ESPSection      = ESPTab:AddSection({Name = "ESP Items & Entities"})
+local NotifySection   = MonsterTab:AddSection({Name = "Notifications"})
+
+-- Services & player
+local Players = game:GetService("Players")
+local workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+
+-- state
+local humanoid, hrp
+local speedEnabled = false
+local speedValue = 25
+
+local autoFarmEnabled = false
+local autoBooksEnabled = false
+local farmThreadRunning = false
+local booksThreadRunning = false
+
+local items = {"Book","Key","Locker","Door","Capsule","Machine","Pathway"}
+local entities = {"Rush","Ambush","Seek","Figure","Halt","Screech","Eyes","Dupe","Snare","Hide","Glitch","Timothy","Jack","Void"}
+local espState = {}
+local createdESP = {} -- map basepart -> gui
+
+-- small safe wait
+local function safeWait(t)
+	t = t or 0.05
+	local target = task.clock() + t
+	repeat task.wait(0.01) until task.clock() >= target
+end
+
+-- Character setup
+local function onCharacter(char)
+	humanoid = char:FindFirstChildOfClass("Humanoid")
+	hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart")
+	if humanoid then
+		-- enforce WalkSpeed if server/AC tries to reset
+		humanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+			if speedEnabled and humanoid then
+				pcall(function() humanoid.WalkSpeed = speedValue end)
+			end
+		end)
+		if speedEnabled then pcall(function() humanoid.WalkSpeed = speedValue end) end
+	end
+end
+if LocalPlayer.Character then onCharacter(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(onCharacter)
+
+-- continuously enforce speed (RenderStepped)
+RunService.RenderStepped:Connect(function()
+	if speedEnabled and humanoid and speedValue then
+		pcall(function() humanoid.WalkSpeed = speedValue end)
+	end
+end)
+
+-- Movement UI
+MovementSection:AddSlider({
+	Name = "WalkSpeed",
+	Min = 16,
+	Max = 220,
+	Default = 25,
+	Increment = 1,
+	ValueName = "Speed",
+	Callback = function(v)
+		speedValue = v
+		if speedEnabled and humanoid then pcall(function() humanoid.WalkSpeed = v end) end
+	end
+})
+
+MovementSection:AddToggle({
+	Name = "Enable Speed Hack",
+	Default = false,
+	Callback = function(v)
+		speedEnabled = v
+		if humanoid then pcall(function() humanoid.WalkSpeed = v and speedValue or 16 end) end
+	end
+})
+
+-- Helper: safe repeated prompt firing (instant interactions)
+local function firePromptRepeated(prompt, times)
+	times = times or 4
+	for i = 1, times do
+		if not prompt or not prompt.Parent then break end
+		pcall(function()
+			-- preferred API if available
+			if typeof(fireproximityprompt) == "function" then
+				fireproximityprompt(prompt, 0)
+			else
+				-- fallback touch-fire (some games rely on touch)
+				local activator = prompt.Parent
+				if activator and activator:IsA("BasePart") and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+					firetouchinterest(LocalPlayer.Character.HumanoidRootPart, activator, 0)
+					task.wait(0.02)
+					firetouchinterest(LocalPlayer.Character.HumanoidRootPart, activator, 1)
+				end
+			end
+		end)
+		task.wait(0.07)
+	end
+end
+
+-- Helper: small-step movement to a position (path-like)
+local function moveToSmallSteps(targetPos, maxStep)
+	if not hrp then return false end
+	maxStep = maxStep or 3
+	local attempts = 0
+	while hrp and (hrp.Position - targetPos).Magnitude > 2 and attempts < 300 do
+		-- compute step
+		local dir = (targetPos - hrp.Position)
+		local dist = dir.Magnitude
+		if dist <= maxStep then
+			pcall(function() hrp.CFrame = CFrame.new(targetPos + Vector3.new(0,3,0)) end)
+			break
+		end
+		local step = dir.Unit * math.min(maxStep, dist)
+		pcall(function() hrp.CFrame = hrp.CFrame + step end)
+		task.wait(0.04)
+		attempts = attempts + 1
+	end
+	return true
+end
+
+-- Auto-Farm: collect things door-to-door (pathing by nearest)
+local function farmLoop()
+	if farmThreadRunning then return end
+	farmThreadRunning = true
+	while autoFarmEnabled do
+		if not hrp then task.wait(0.2) goto farm_continue end
+
+		-- gather targets: doors/capsules/machines/pathways/keys with prompts
+		local targets = {}
+		for _, o in pairs(workspace:GetDescendants()) do
+			if not o or not o.Parent then goto tf_end end
+			local okPart = nil
+			if o:IsA("Model") then okPart = o:FindFirstChildWhichIsA("BasePart") end
+			if o:IsA("BasePart") then okPart = o end
+			if okPart then
+				local nm = string.lower(o.Name)
+				local accept = nm:find("capsule") or nm:find("machine") or nm:find("pathway") or nm:find("door") or nm:find("key")
+				if accept then
+					local prompt = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+					if prompt then
+						table.insert(targets, {part = okPart, prompt = prompt, name = o.Name})
+					end
+				end
+			end
+			::tf_end::
+		end
+
+		-- sort by distance from player hrp (closest first)
+		table.sort(targets, function(a,b)
+			return (a.part.Position - hrp.Position).Magnitude < (b.part.Position - hrp.Position).Magnitude
+		end)
+
+		-- iterate targets sequentially (walk to each safely and interact)
+		for _, t in ipairs(targets) do
+			if not autoFarmEnabled then break end
+			if not t.part or not t.prompt or not hrp then break end
+			-- path small steps
+			moveToSmallSteps(t.part.Position, 3)
+			-- if close enough, fire prompt safely
+			if (t.part.Position - hrp.Position).Magnitude <= 6 then
+				firePromptRepeated(t.prompt, 5)
+				task.wait(0.12)
+			end
+		end
+
+		::farm_continue::
+		task.wait(0.4)
+	end
+	farmThreadRunning = false
+end
+
+FarmSection:AddToggle({
+	Name = "Auto Farm (Doors/Keys/Capsules/Machines/Pathways)",
+	Default = false,
+	Callback = function(v)
+		autoFarmEnabled = v
+		if v then spawn(farmLoop) end
+	end
+})
+
+-- Auto Books loop: collect books and placeholder auto-code logic
+local function booksLoop()
+	if booksThreadRunning then return end
+	booksThreadRunning = true
+	while autoBooksEnabled do
+		if not hrp then task.wait(0.2) goto books_continue end
+
+		local books = {}
+		for _, o in pairs(workspace:GetDescendants()) do
+			if o and o.Parent and string.lower(o.Name) == "book" and o:IsA("BasePart") then
+				local prompt = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt then table.insert(books, {part = o, prompt = prompt}) end
+			end
+		end
+
+		table.sort(books, function(a,b) return (a.part.Position - hrp.Position).Magnitude < (b.part.Position - hrp.Position).Magnitude end)
+
+		for _, b in ipairs(books) do
+			if not autoBooksEnabled then break end
+			if not b.part then break end
+			moveToSmallSteps(b.part.Position, 3)
+			firePromptRepeated(b.prompt, 4)
+			task.wait(0.12)
+		end
+
+		-- PLACEHOLDER: auto-enter figure room code logic must be game-specific.
+		-- Example approach (depends on game implementation): find the GUI, press buttons or call remote.
+		-- If you can share how the in-game Figure code UI is structured, I will integrate it.
+
+		::books_continue::
+		task.wait(0.5)
+	end
+	booksThreadRunning = false
+end
+
+BooksSection:AddToggle({
+	Name = "Auto Collect Books / Try Auto-Code",
+	Default = false,
+	Callback = function(v)
+		autoBooksEnabled = v
+		if v then spawn(booksLoop) end
+	end
+})
+
+-- ESP functions
+local function makeESP(part, label, color)
+	if not part or not part:IsA("BasePart") then return end
+	if createdESP[part] and createdESP[part].Parent then return end
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "ESPTag"
+	bb.Size = UDim2.new(0,120,0,36)
+	bb.AlwaysOnTop = true
+	bb.Adornee = part
+
+	local txt = Instance.new("TextLabel", bb)
+	txt.Size = UDim2.new(1,0,1,0)
+	txt.BackgroundTransparency = 1
+	txt.Text = label
+	txt.TextColor3 = color
+	txt.Font = Enum.Font.SourceSansSemibold
+	txt.TextScaled = true
+
+	bb.Parent = part
+	createdESP[part] = bb
+end
+
+local function clearESPForName(nameLower)
+	for part, gui in pairs(createdESP) do
+		if part and part.Name and string.lower(part.Name):find(nameLower) then
+			pcall(function() gui:Destroy() end)
+			createdESP[part] = nil
+		end
+	end
+end
+
+local function clearAllESP()
+	for part, gui in pairs(createdESP) do
+		pcall(function() gui:Destroy() end)
+	end
+	createdESP = {}
+end
+
+-- ESP scanner
+RunService.RenderStepped:Connect(function()
+	for _, obj in pairs(workspace:GetDescendants()) do
+		if not obj or not obj.Parent then goto skip_obj end
+
+		-- entities exact match
+		for _, en in ipairs(entities) do
+			if espState[en] and string.lower(obj.Name) == string.lower(en) then
+				local part = obj:IsA("Model") and obj:FindFirstChildWhichIsA("BasePart") or (obj:IsA("BasePart") and obj)
+				if part then makeESP(part, en, Color3.fromRGB(255,60,60)) end
+			end
+		end
+
+		-- items substring match
+		for _, iname in ipairs(items) do
+			if espState[iname] and string.lower(obj.Name):find(string.lower(iname)) then
+				local part = obj:IsA("Model") and obj:FindFirstChildWhichIsA("BasePart") or (obj:IsA("BasePart") and obj)
+				if part then
+					local col = iname == "Book" and Color3.fromRGB(0,220,100)
+						or iname == "Key" and Color3.fromRGB(255,210,0)
+						or iname == "Locker" and Color3.fromRGB(255,120,200)
+						or iname == "Door" and Color3.fromRGB(255,255,255)
+						or iname == "Capsule" and Color3.fromRGB(0,200,255)
+						or iname == "Machine" and Color3.fromRGB(200,0,255)
+						or iname == "Pathway" and Color3.fromRGB(255,150,40)
+						or Color3.fromRGB(255,255,255)
+					makeESP(part, iname, col)
+				end
+			end
+		end
+
+		::skip_obj::
+	end
+end)
+
+-- ESP toggles
+for _, iname in ipairs(items) do
+	ESPSection:AddToggle({
+		Name = "ESP "..iname,
+		Default = false,
+		Callback = function(v)
+			espState[iname] = v
+			if not v then clearESPForName(string.lower(iname)) end
+		end
+	})
+end
+for _, en in ipairs(entities) do
+	ESPSection:AddToggle({
+		Name = "ESP "..en,
+		Default = false,
+		Callback = function(v)
+			espState[en] = v
+			if not v then clearESPForName(string.lower(en)) end
+		end
+	})
+end
+
+-- Monster notifications
+NotifySection:AddToggle({
+	Name = "Notify Rush / Ambush / Seek",
+	Default = false,
+	Callback = function(v)
+		if v then
+			workspace.DescendantAdded:Connect(function(obj)
+				if not obj or not obj.Parent then return end
+				if obj:IsA("Model") and (obj.Name == "RushMoving" or obj.Name == "AmbushMoving" or obj.Name == "Seek") then
+					OrionLib:MakeNotification({
+						Name = "Monster Incoming!",
+						Content = obj.Name.." detected nearby!",
+						Image = "rbxassetid://4483345998",
+						Time = 5
+					})
+				end
+			end)
+		end
+	end
+})
+
+-- GUI drag attempt: find Orion main frame and make draggable (best-effort)
+spawn(function()
+	local core = game:GetService("CoreGui")
+	local tries = 0
+	while tries < 60 do
+		local orion = core:FindFirstChild("Orion")
+		if orion then
+			-- find a top-level frame inside Orion
+			local frame = orion:FindFirstChildWhichIsA("Frame", true) or orion:FindFirstChildOfClass("ScreenGui")
+			if frame and frame:IsA("GuiObject") then
+				local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+				frame.InputBegan:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.MouseButton1 then
+						dragging = true
+						dragStart = input.Position
+						startPos = frame.Position
+						input.Changed:Connect(function()
+							if input.UserInputState == Enum.UserInputState.End then dragging = false end
+						end)
+					end
+				end)
+				frame.InputChanged:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.MouseMovement then dragInput = input end
+				end)
+				UIS.InputChanged:Connect(function(input)
+					if input == dragInput and dragging and dragStart and startPos then
+						local delta = input.Position - dragStart
+						pcall(function()
+							frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+						end)
+					end
+				end)
+				break
+			end
+		end
+		tries = tries + 1
+		task.wait(0.1)
+	end
+end)
+
+-- Toggle Orion GUI with RightShift
+UIS.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.RightShift then
+		local core = game:GetService("CoreGui")
+		local orion = core:FindFirstChild("Orion")
+		if orion then orion.Enabled = not orion.Enabled end
+	end
+end)
+
+OrionLib:Init()
